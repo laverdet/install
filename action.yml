@@ -93,21 +93,21 @@ runs:
         # Hash results for cache keys
         RUNNER_SALT=$(echo "$RUNNER_ARCH" | sha256sum | cut -d' ' -f1)
         SOURCES_KEY=${RESULT%%:*}
-        SOURCES_KEY=$(echo "$RUNNER_SALT" "$SOURCES_KEY" | sha256sum | cut -d' ' -f1)
+        SOURCES_KEY=$(echo "$RUNNER_SALT" "$SOURCES_KEY" | sha256sum | cut -d' ' -f1 | cut -c-16)
         RESULT=${RESULT#*:}
         INSTALLED_KEY=${RESULT%%:*}
         INSTALLED_KEY=$(echo "$RUNNER_SALT" "$INSTALLED_KEY" | sha256sum | cut -d' ' -f1)
         RESULT=${RESULT#*:}
         PACKAGES=${RESULT#*:}
-        PACKAGES_KEY=$(echo "$RUNNER_SALT" "$INSTALLED_KEY" "$PACKAGES" | sha256sum | cut -d' ' -f1)
+        PACKAGES_KEY=$(echo "$RUNNER_SALT" "$INSTALLED_KEY" "$PACKAGES" | sha256sum | cut -d' ' -f1 | cut -c-16)
 
         # Outputs
         if [ ! "$PACKAGES" ]; then
           echo "No packages to install." >&2
         fi
-        echo "sources-key=$(echo "$SOURCES_KEY" | cut -c-16)" >> "$GITHUB_OUTPUT"
+        echo "sources-key=$SOURCES_KEY" >> "$GITHUB_OUTPUT"
         echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
-        echo "packages-key=$(echo "$PACKAGES_KEY" | cut -c-16)" >> "$GITHUB_OUTPUT"
+        echo "packages-key=$PACKAGES_KEY" >> "$GITHUB_OUTPUT"
 
     # Restore sources cache
     - uses: actions/cache/restore@v5
@@ -116,27 +116,42 @@ runs:
         inputs.cache == 'true' &&
         steps.manifest.outputs.packages != ''
       with:
-        key: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.sources-key }}
+        key: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.sources-key }}-
+        restore-keys: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.sources-key }}-
         path: ./.install/${{ steps.manifest.outputs.sources-key }}.tar
 
-    # Restore packages cache
+    # Identify restored snapshot
+    - shell: sh
+      id: snapshot
+      if: steps.sources.outputs.cache-matched-key != ''
+      env:
+        MATCHED_KEY: ${{ steps.sources.outputs.cache-matched-key }}
+      run: |
+        # Identify restored snapshot
+        set -u
+        echo "id=${MATCHED_KEY##*/}" >> "$GITHUB_OUTPUT"
+
+    # Restore packages cache [bound to snapshot]
     - uses: actions/cache/restore@v5
       id: packages
-      if: steps.sources.outcome == 'success'
+      if: steps.snapshot.outcome == 'success'
       with:
-        key: install/packages/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.packages-key }}
+        key: install/packages/${{ steps.tool.outputs.flavor }}/${{ steps.snapshot.outputs.id }}/${{ steps.manifest.outputs.packages-key }}
         path: ./.install/${{ steps.manifest.outputs.packages-key }}.tar
 
     # Install
     - shell: sh
+      id: install
       if: steps.manifest.outputs.packages != ''
       working-directory: ${{ github.action_path }}
       env:
+        CACHE: ${{ inputs.cache }}
         EXPORT: ${{ inputs.export }}
         EXPORT_PATH: ${{ inputs.path }}
         FLAVOR: ${{ steps.tool.outputs.flavor }}
         PACKAGES_KEY: ${{ steps.manifest.outputs.packages-key }}
         PACKAGES: ${{ steps.manifest.outputs.packages }}
+        SNAPSHOT: ${{ steps.snapshot.outputs.id }}
         SOURCES_KEY: ${{ steps.manifest.outputs.sources-key }}
         TOOL: ${{ steps.tool.outputs.tool }}
       run: |
@@ -147,20 +162,25 @@ runs:
           GITHUB_WORKSPACE=$(cygpath.exe -u "$GITHUB_WORKSPACE")
         fi
         SOURCES_TAR=-
-        if ${{ steps.sources.outcome == 'success' }}; then
-          SOURCES_TAR="$GITHUB_WORKSPACE/.install/$SOURCES_KEY.tar"
-          # Sources cache must be ignored if the packages cache failed, otherwise the package
-          # manager will try (and probably fail) to download stale packages.
-          if ${{ steps.packages.outputs.cache-hit != 'true' }}; then
-            rm -f "$SOURCES_TAR"
-          fi
-        fi
         PACKAGES_TAR=-
-        if ${{ steps.packages.outcome == 'success' }}; then
+        if [ "$CACHE" = true ]; then
+          SOURCES_TAR="$GITHUB_WORKSPACE/.install/$SOURCES_KEY.tar"
           PACKAGES_TAR="$GITHUB_WORKSPACE/.install/$PACKAGES_KEY.tar"
         fi
         mkdir -p "$GITHUB_WORKSPACE/.install"
         "$FLAVOR/install" "$TOOL" "$SOURCES_TAR" "$PACKAGES_TAR" $PACKAGES
+
+        if [ "$CACHE" = true ]; then
+          if [ -f "$SOURCES_TAR" ]; then
+            echo "save-sources=true" >> "$GITHUB_OUTPUT"
+            echo "snapshot=$SOURCES_KEY-$(date -u +%Y-%m-%d_%H:%M:%S)" >> "$GITHUB_OUTPUT"
+          else
+            echo "snapshot=$SNAPSHOT" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "$PACKAGES_TAR" ]; then
+            echo "save-packages=true" >> "$GITHUB_OUTPUT"
+          fi
+        fi
 
         echo "$EXPORT" | while read -r LINE; do
           echo "$LINE" >> "$GITHUB_ENV"
@@ -171,20 +191,16 @@ runs:
 
     # Save sources cache
     - uses: actions/cache/save@v5
-      if: |
-        steps.sources.outcome == 'success' &&
-        (steps.sources.outputs.cache-hit != 'true' || steps.packages.outputs.cache-hit != 'true')
+      if: steps.install.outputs.save-sources == 'true'
       with:
-        key: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.sources-key }}
+        key: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.install.outputs.snapshot }}
         path: ./.install/${{ steps.manifest.outputs.sources-key }}.tar
 
     # Save packages cache
     - uses: actions/cache/save@v5
-      if: |
-        steps.packages.outcome == 'success' &&
-        (steps.sources.outputs.cache-hit != 'true' || steps.packages.outputs.cache-hit != 'true')
+      if: steps.install.outputs.save-packages == 'true'
       with:
-        key: install/packages/${{ steps.tool.outputs.flavor }}/${{ steps.manifest.outputs.packages-key }}
+        key: install/packages/${{ steps.tool.outputs.flavor }}/${{ steps.install.outputs.snapshot }}/${{ steps.manifest.outputs.packages-key }}
         path: ./.install/${{ steps.manifest.outputs.packages-key }}.tar
 
     # Cleanup

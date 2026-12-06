@@ -13,41 +13,81 @@ if [ "$ROOT" = "$PACMAN_PATH" ]; then
 	fi
 fi
 SUDO=
+STAGE=$HOME/.install
 
-# Update sources
+download_packages() {
+	rm -rf "$STAGE"
+	mkdir "$STAGE"
+	"$PACMAN" -Sw --noconfirm --cachedir "$STAGE" "$@" || return
+	tar cf "$PACKAGES_TAR" -C "$STAGE" .
+}
+
+install_packages() {
+	$SUDO "$PACMAN" -U --noconfirm "$STAGE"/*.tar.zst
+}
+
+# Checks that every package `-S` would fetch has been staged
+staged_packages() {
+	URLS=$("$PACMAN" -Sp --noconfirm "$@") || return
+	echo "$URLS" | while read -r URL; do
+		if [ "$URL" ] && [ ! -f "$STAGE/${URL##*/}" ]; then
+			exit 1
+		fi
+	done
+}
+
+# No cache
 if [ "$SOURCES_TAR" = - ]; then
-	echo ::group::Update [no cache]
+	echo "::group::Update [no cache]"
 	$SUDO "$PACMAN" -Sy
 	echo ::endgroup::
-elif [ -f "$SOURCES_TAR" ]; then
-	echo ::group::Update [cache hit]
-	tar xf "$SOURCES_TAR" -C "$ROOT/"
-	echo ::endgroup::
-else
-	echo ::group::Update [cache miss]
-	$SUDO "$PACMAN" -Sy
-	tar cf "$SOURCES_TAR" -C "$ROOT/" var/lib/pacman/
-	echo ::endgroup::
-fi
-
-# Install packages
-if [ "$PACKAGES_TAR" = - ]; then
-	echo ::group::Install [no cache]
+	echo "::group::Install [no cache]"
 	$SUDO "$PACMAN" -S --noconfirm "$@"
 	echo ::endgroup::
-else
-	rm -rf ~/.install
-	mkdir ~/.install
+	exit
+fi
+
+if [ -f "$SOURCES_TAR" ]; then
+	echo "::group::Update [cache hit]"
+	tar xf "$SOURCES_TAR" -C "$ROOT/"
+	echo ::endgroup::
 	if [ -f "$PACKAGES_TAR" ]; then
-		echo ::group::Install [cache hit]
-		tar xf "$PACKAGES_TAR" -C ~/.install
-		$SUDO "$PACMAN" -U --noconfirm ~/.install/*.tar.zst
+		echo "::group::Install [cache hit]"
+		rm -rf "$STAGE"
+		mkdir "$STAGE"
+		tar xf "$PACKAGES_TAR" -C "$STAGE"
+		if staged_packages "$@"; then
+			install_packages
+			rm -rf "$STAGE"
+			rm -f "$SOURCES_TAR" "$PACKAGES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Incomplete packages cache."
 		echo ::endgroup::
 	else
-		echo ::group::Install [cache miss]
-		"$PACMAN" -Sw --noconfirm --cachedir ~/.install "$@"
-		tar cf "$PACKAGES_TAR" -C ~/.install .
-		$SUDO "$PACMAN" -U --noconfirm ~/.install/*.tar.zst
+		echo "::group::Install [cache miss]"
+		if download_packages "$@"; then
+			install_packages
+			rm -rf "$STAGE"
+			rm -f "$SOURCES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Stale source cache."
 		echo ::endgroup::
 	fi
+	echo "::group::Update [refresh]"
+else
+	echo "::group::Update [cache miss]"
 fi
+
+# Fresh sources & packages
+$SUDO "$PACMAN" -Sy
+tar cf "$SOURCES_TAR" -C "$ROOT/" var/lib/pacman/sync
+echo ::endgroup::
+echo "::group::Install [cache miss]"
+download_packages "$@"
+install_packages
+rm -rf "$STAGE"
+echo ::endgroup::

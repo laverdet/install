@@ -4,47 +4,81 @@ APT=$1; shift
 SOURCES_TAR=$1; shift
 PACKAGES_TAR=$1; shift
 SUDO=$(command -v sudo || echo eval)
+SPAM_EXPR="^Preparing to unpack|^Unpacking|^Selecting previously unselected package|^\(Reading database"
 
-# Update sources
+quiet() {
+	rm -f .stdout
+	mkfifo .stdout
+	grep -Ev "$SPAM_EXPR" < .stdout | cat &
+	"$@" > .stdout && STATUS=0 || STATUS=$?
+	wait
+	rm -f .stdout
+	return "$STATUS"
+}
+trap 'rm -f .stdout' EXIT
+
+download_packages() {
+	$SUDO rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial
+	# shellcheck disable=SC2086
+	quiet $SUDO "$APT" -qq install --no-install-recommends --download-only -y "$@" || return
+	$SUDO rm -f /var/cache/apt/archives/lock
+	$SUDO rm -rf /var/cache/apt/archives/partial
+	tar cf "$PACKAGES_TAR" -C / var/cache/apt/archives
+}
+
+install_packages() {
+	# shellcheck disable=SC2086
+	quiet $SUDO DEBIAN_FRONTEND=noninteractive "$APT" -qq install --no-install-recommends -y "$@"
+}
+
+# No cache
 if [ "$SOURCES_TAR" = - ]; then
-	echo ::group::Update [no cache]
+	echo "::group::Update [no cache]"
 	$SUDO "$APT" -q update
 	echo ::endgroup::
-elif [ -f "$SOURCES_TAR" ]; then
-	echo ::group::Update [cache hit]
+	echo "::group::Install [no cache]"
+	install_packages "$@"
+	echo ::endgroup::
+	exit
+fi
+
+if [ -f "$SOURCES_TAR" ]; then
+	echo "::group::Update [cache hit]"
 	$SUDO tar xf "$SOURCES_TAR" -C /
 	echo ::endgroup::
+	if [ -f "$PACKAGES_TAR" ]; then
+		echo "::group::Install [cache hit]"
+		$SUDO tar xf "$PACKAGES_TAR" -C /
+		if install_packages -o APT::Get::Download=false "$@"; then
+			rm -f "$SOURCES_TAR" "$PACKAGES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Incomplete packages cache."
+		echo ::endgroup::
+	else
+		echo "::group::Install [cache miss]"
+		if download_packages "$@"; then
+			install_packages "$@"
+			rm -f "$SOURCES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Stale source cache."
+		echo ::endgroup::
+	fi
+	echo "::group::Update [refresh]"
 else
-	echo ::group::Update [cache miss]
-	$SUDO "$APT" -q update
-	$SUDO rm /var/lib/apt/lists/lock
-	$SUDO rmdir /var/lib/apt/lists/partial
-	tar cf "$SOURCES_TAR" -C / var/lib/apt/lists
-	echo ::endgroup::
+	echo "::group::Update [cache miss]"
 fi
 
-# Install packages
-SPAM_EXPR="^Preparing to unpack|^Unpacking|^Selecting previously unselected package|^\(Reading database"
-if [ "$PACKAGES_TAR" = - ]; then
-	echo ::group::Install [no cache]
-elif [ -f "$PACKAGES_TAR" ]; then
-	echo ::group::Install [cache hit]
-	$SUDO tar xf "$PACKAGES_TAR" -C /
-else
-	echo ::group::Install [cache miss]
-	mkfifo .stdout
-	trap 'rm -f .stdout' EXIT
-	grep -Ev "$SPAM_EXPR" < .stdout | cat &
-	$SUDO "$APT" -qq install --no-install-recommends --download-only -y "$@" > .stdout
-	$SUDO rm /var/cache/apt/archives/lock
-	$SUDO rmdir /var/cache/apt/archives/partial
-	tar cf "$PACKAGES_TAR" -C / var/cache/apt/archives
-	grep -Ev "$SPAM_EXPR" < .stdout | cat &
-	$SUDO DEBIAN_FRONTEND=noninteractive "$APT" -qq install --no-install-recommends -y "$@" > .stdout
-	rm .stdout
-fi
-mkfifo .stdout
-trap 'rm -f .stdout' EXIT
-grep -Ev "$SPAM_EXPR" < .stdout | cat &
-$SUDO DEBIAN_FRONTEND=noninteractive "$APT" -qq install --no-install-recommends -y "$@" > .stdout
+# Fresh sources & packages
+$SUDO "$APT" -q update
+$SUDO rm -f /var/lib/apt/lists/lock
+$SUDO rm -rf /var/lib/apt/lists/partial
+tar cf "$SOURCES_TAR" -C / var/lib/apt/lists
+echo ::endgroup::
+echo "::group::Install [cache miss]"
+download_packages "$@"
+install_packages "$@"
 echo ::endgroup::

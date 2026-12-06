@@ -4,43 +4,70 @@ APK=$1; shift
 SOURCES_TAR=$1; shift
 PACKAGES_TAR=$1; shift
 SUDO=$(command -v sudo || true)
+STAGE=$HOME/.install
 
-# Update sources
+download_packages() {
+	rm -rf "$STAGE"
+	mkdir "$STAGE"
+	"$APK" fetch -R --output "$STAGE" "$@" || return
+	tar cf "$PACKAGES_TAR" -C "$STAGE" .
+}
+
+install_packages() {
+	$SUDO "$APK" add "$@" "$STAGE"/*.apk
+}
+
+# No cache
 if [ "$SOURCES_TAR" = - ]; then
-	echo ::group::Update [no cache]
+	echo "::group::Update [no cache]"
 	$SUDO "$APK" update
 	echo ::endgroup::
-elif [ -f "$SOURCES_TAR" ]; then
-	echo ::group::Update [cache hit]
-	tar xf "$SOURCES_TAR" -C /
-	echo ::endgroup::
-else
-	echo ::group::Update [cache miss]
-	$SUDO "$APK" update
-	tar cf "$SOURCES_TAR" -C / var/cache/apk
-	echo ::endgroup::
-fi
-
-# Install packages
-# nb: `tar` added for cache action compatibility
-if [ "$PACKAGES_TAR" = - ]; then
-	echo ::group::Install [no cache]
+	echo "::group::Install [no cache]"
 	$SUDO "$APK" add "$@"
 	echo ::endgroup::
-else
-	rm -rf ~/.install
-	mkdir ~/.install
+	exit
+fi
+
+if [ -f "$SOURCES_TAR" ]; then
+	echo "::group::Update [cache hit]"
+	$SUDO tar xf "$SOURCES_TAR" -C /
+	echo ::endgroup::
 	if [ -f "$PACKAGES_TAR" ]; then
-		echo ::group::Install [cache hit]
-		tar xf "$PACKAGES_TAR" -C ~/.install
-		$SUDO "$APK" add ~/.install/*.apk
+		echo "::group::Install [cache hit]"
+		rm -rf "$STAGE"
+		mkdir "$STAGE"
+		tar xf "$PACKAGES_TAR" -C "$STAGE"
+		if install_packages --no-network "$@"; then
+			rm -rf "$STAGE"
+			rm -f "$SOURCES_TAR" "$PACKAGES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Incomplete packages cache."
 		echo ::endgroup::
 	else
-		echo ::group::Install [cache miss]
-		"$APK" fetch -R --output ~/.install "$@"
-		tar cf "$PACKAGES_TAR" -C ~/.install .
-		$SUDO "$APK" add ~/.install/*.apk
+		echo "::group::Install [cache miss]"
+		if download_packages "$@"; then
+			install_packages "$@"
+			rm -rf "$STAGE"
+			rm -f "$SOURCES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Stale source cache."
 		echo ::endgroup::
 	fi
-	rm -rf ~/.install/*
+	echo "::group::Update [refresh]"
+else
+	echo "::group::Update [cache miss]"
 fi
+
+# Fresh sources & packages
+$SUDO "$APK" update
+tar cf "$SOURCES_TAR" -C / var/cache/apk
+echo ::endgroup::
+echo "::group::Install [cache miss]"
+download_packages "$@"
+install_packages "$@"
+rm -rf "$STAGE"
+echo ::endgroup::
