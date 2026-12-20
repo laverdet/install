@@ -24,7 +24,7 @@ jobs:
             packages: ca-certificates curl git
           - os: windows-2025-vs2026
             tool: /c/msys64/usr/bin/pacman
-            packages: mingw64/mingw-w64-%a-ninja
+            packages: mingw64/mingw-w64-%a-ninja mingw-w64-clang-%a-boost
 
     name: ${{ matrix.host.os }} ${{ matrix.host.container }}
     runs-on: ${{ matrix.host.os }}
