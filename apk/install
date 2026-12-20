@@ -6,17 +6,6 @@ PACKAGES_TAR=$1; shift
 SUDO=$(command -v sudo || true)
 STAGE=$HOME/.install
 
-download_packages() {
-	rm -rf "$STAGE"
-	mkdir "$STAGE"
-	"$APK" fetch -R --output "$STAGE" "$@" || return
-	tar cf "$PACKAGES_TAR" -C "$STAGE" .
-}
-
-install_packages() {
-	$SUDO "$APK" add "$@" "$STAGE"/*.apk
-}
-
 # No cache
 if [ "$SOURCES_TAR" = - ]; then
 	echo "::group::Update [no cache]"
@@ -28,16 +17,40 @@ if [ "$SOURCES_TAR" = - ]; then
 	exit
 fi
 
+# `$STAGE` is used as apk's own package cache, which holds the repository indexes [sources] as well
+# as downloaded packages. Automatic index refresh is disabled [`--cache-max-age`, 10 years in
+# minutes] since that would silently desynchronize the restored sources snapshot from the packages
+# fetched against it. Only `apk update` replaces the snapshot.
+# nb: Do not stage packages with `apk fetch -R` and install them with `apk add *.apk`. That pins
+# every package in the dependency closure into `world` by checksum, so a later invocation which
+# fetches a newer version of any of those packages fails to resolve.
+apk_cache() {
+	$SUDO "$APK" --cache-dir "$STAGE" --cache-max-age 5256000 "$@"
+}
+
+install_packages() {
+	apk_cache add "$@"
+}
+
+# Collects downloaded packages into `$PACKAGES_TAR`
+pack_packages() (
+	cd "$STAGE"
+	set -- ./*.apk
+	if [ -e "$1" ]; then
+		tar cf "$PACKAGES_TAR" "$@"
+	fi
+)
+
+mkdir -p "$STAGE"
+rm -f "$STAGE"/*
 if [ -f "$SOURCES_TAR" ]; then
 	echo "::group::Update [cache hit]"
-	$SUDO tar xf "$SOURCES_TAR" -C /
+	tar xf "$SOURCES_TAR" -C "$STAGE"
 	echo ::endgroup::
 	if [ -f "$PACKAGES_TAR" ]; then
 		echo "::group::Install [cache hit]"
-		rm -rf "$STAGE"
-		mkdir "$STAGE"
 		tar xf "$PACKAGES_TAR" -C "$STAGE"
-		if install_packages --no-network "$@"; then
+		if apk_cache add --no-network "$@"; then
 			rm -rf "$STAGE"
 			rm -f "$SOURCES_TAR" "$PACKAGES_TAR"
 			echo ::endgroup::
@@ -47,8 +60,8 @@ if [ -f "$SOURCES_TAR" ]; then
 		echo ::endgroup::
 	else
 		echo "::group::Install [cache miss]"
-		if download_packages "$@"; then
-			install_packages "$@"
+		if install_packages "$@"; then
+			pack_packages
 			rm -rf "$STAGE"
 			rm -f "$SOURCES_TAR"
 			echo ::endgroup::
@@ -58,16 +71,17 @@ if [ -f "$SOURCES_TAR" ]; then
 		echo ::endgroup::
 	fi
 	echo "::group::Update [refresh]"
+	rm -f "$STAGE"/*
 else
 	echo "::group::Update [cache miss]"
 fi
 
 # Fresh sources & packages
-$SUDO "$APK" update
-tar cf "$SOURCES_TAR" -C / var/cache/apk
+apk_cache update
+tar cf "$SOURCES_TAR" -C "$STAGE" .
 echo ::endgroup::
 echo "::group::Install [cache miss]"
-download_packages "$@"
 install_packages "$@"
+pack_packages
 rm -rf "$STAGE"
 echo ::endgroup::
