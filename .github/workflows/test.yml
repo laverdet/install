@@ -33,7 +33,7 @@ jobs:
     runs-on: ${{ matrix.host.os }}
     container: ${{ matrix.host.container }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ./apt/sources
         if: matrix.host.tool == 'apt'

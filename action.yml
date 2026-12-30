@@ -94,7 +94,7 @@ runs:
         echo "key=$KEY" >> "$GITHUB_OUTPUT"
 
     # Restore bootstrap cache
-    - uses: actions/cache/restore@v5
+    - uses: actions/cache/restore@v6
       id: bootstrap-cache
       if: |
         inputs.cache == 'true' &&
@@ -124,7 +124,7 @@ runs:
         "$FLAVOR/bootstrap" "$TOOL" "$BOOTSTRAP"
 
     # Save bootstrap cache
-    - uses: actions/cache/save@v5
+    - uses: actions/cache/save@v6
       if: |
         steps.bootstrap-cache.outcome != 'skipped' &&
         steps.bootstrap-cache.outputs.cache-hit != 'true'
@@ -174,7 +174,7 @@ runs:
         echo "packages-key=$PACKAGES_KEY" >> "$GITHUB_OUTPUT"
 
     # Restore sources cache
-    - uses: actions/cache/restore@v5
+    - uses: actions/cache/restore@v6
       id: sources
       if: |
         inputs.cache == 'true' &&
@@ -196,7 +196,7 @@ runs:
         echo "id=${MATCHED_KEY##*/}" >> "$GITHUB_OUTPUT"
 
     # Restore packages cache [bound to snapshot]
-    - uses: actions/cache/restore@v5
+    - uses: actions/cache/restore@v6
       id: packages
       if: steps.snapshot.outcome == 'success'
       with:
@@ -254,14 +254,14 @@ runs:
         done
 
     # Save sources cache
-    - uses: actions/cache/save@v5
+    - uses: actions/cache/save@v6
       if: steps.install.outputs.save-sources == 'true'
       with:
         key: install/sources/${{ steps.tool.outputs.flavor }}/${{ steps.install.outputs.snapshot }}
         path: ./.install/${{ steps.manifest.outputs.sources-key }}.tar
 
     # Save packages cache
-    - uses: actions/cache/save@v5
+    - uses: actions/cache/save@v6
       if: steps.install.outputs.save-packages == 'true'
       with:
         key: install/packages/${{ steps.tool.outputs.flavor }}/${{ steps.install.outputs.snapshot }}/${{ steps.manifest.outputs.packages-key }}
