@@ -59,14 +59,78 @@ runs:
             # pacman [arch, msys2 (not automatically detected)]
             echo "flavor=pacman" >> "$GITHUB_OUTPUT"
             echo "tool=pacman" >> "$GITHUB_OUTPUT"
+          elif [ "$(uname -s)" = Darwin ]; then
+            # macports [macos; bootstrapped below if needed]
+            echo "flavor=macports" >> "$GITHUB_OUTPUT"
+            echo "tool=port" >> "$GITHUB_OUTPUT"
           else
             echo "Could not detect package manager" >&2
             exit 1
           fi
         else
-          echo "flavor=$(basename "$TOOL")" >> "$GITHUB_OUTPUT"
+          FLAVOR=$(basename "$TOOL")
+          case $FLAVOR in
+            # MacPorts' command is `port`
+            macports) TOOL=port ;;
+            port) FLAVOR=macports ;;
+          esac
+          echo "flavor=$FLAVOR" >> "$GITHUB_OUTPUT"
           echo "tool=$TOOL" >> "$GITHUB_OUTPUT"
         fi
+
+    # Check whether the package manager itself needs to be installed
+    - shell: sh
+      id: bootstrap
+      if: steps.tool.outputs.flavor == 'macports'
+      working-directory: ${{ github.action_path }}
+      env:
+        FLAVOR: ${{ steps.tool.outputs.flavor }}
+        TOOL: ${{ steps.tool.outputs.tool }}
+      run: |
+        # Check bootstrap
+        set -u
+
+        KEY=$("$FLAVOR/bootstrap" "$TOOL")
+        echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+    # Restore bootstrap cache
+    - uses: actions/cache/restore@v5
+      id: bootstrap-cache
+      if: |
+        inputs.cache == 'true' &&
+        steps.bootstrap.outputs.key != ''
+      with:
+        key: install/bootstrap/${{ steps.tool.outputs.flavor }}/${{ steps.bootstrap.outputs.key }}
+        path: ./.install/bootstrap
+
+    # Bootstrap
+    - shell: sh
+      if: steps.bootstrap.outputs.key != ''
+      working-directory: ${{ github.action_path }}
+      env:
+        CACHE: ${{ inputs.cache }}
+        FLAVOR: ${{ steps.tool.outputs.flavor }}
+        GITHUB_TOKEN: ${{ github.token }}
+        TOOL: ${{ steps.tool.outputs.tool }}
+      run: |
+        # Bootstrap
+        set -u
+
+        BOOTSTRAP=-
+        if [ "$CACHE" = true ]; then
+          mkdir -p "$GITHUB_WORKSPACE/.install"
+          BOOTSTRAP="$GITHUB_WORKSPACE/.install/bootstrap"
+        fi
+        "$FLAVOR/bootstrap" "$TOOL" "$BOOTSTRAP"
+
+    # Save bootstrap cache
+    - uses: actions/cache/save@v5
+      if: |
+        steps.bootstrap-cache.outcome != 'skipped' &&
+        steps.bootstrap-cache.outputs.cache-hit != 'true'
+      with:
+        key: install/bootstrap/${{ steps.tool.outputs.flavor }}/${{ steps.bootstrap.outputs.key }}
+        path: ./.install/bootstrap
 
     # Build manifest
     - shell: sh
@@ -222,6 +286,7 @@ runs:
           rm "$GITHUB_ACTION_PATH/shim-active"
         fi
         rm -f \
+          "$GITHUB_WORKSPACE/.install/bootstrap" \
           "$GITHUB_WORKSPACE/.install/$PACKAGES_KEY.tar" \
           "$GITHUB_WORKSPACE/.install/$SOURCES_KEY.tar" \
         ;

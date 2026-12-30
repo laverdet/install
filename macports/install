@@ -1,0 +1,117 @@
+#!/bin/sh
+set -eu
+PORT=$1; shift
+SOURCES_TAR=$1; shift
+PACKAGES_TAR=$1; shift
+PREFIX=$(./macports/prefix "$PORT")
+PORT=$PREFIX/bin/port
+PORTDBPATH=$(sed -nE 's/^portdbpath[[:space:]]+//p' "$PREFIX/etc/macports/macports.conf" | tail -1)
+PORTDBPATH=${PORTDBPATH:-$PREFIX/var/macports}
+SOFTWARE=$PORTDBPATH/software
+SOURCES=$PORTDBPATH/sources
+VERIFIED=$PORTDBPATH/incoming/verified
+SUDO=$(command -v sudo || true)
+ACTIVE=$("$PORT" -q echo active 2>/dev/null || true)
+
+# Each ports tree synced from a tarball is extracted next to a copy of the tarball, in `remote`. The
+# copy only serves incremental rsync, and is large. Everything else is what `port` reads.
+EXCLUDES=$(grep -oE '^[a-z]+://[^[:space:]]+\.tar(\.gz|\.bz2)?' "$PREFIX/etc/macports/sources.conf" |
+	sed -E "s|^[a-z]+://||; s|/[^/]*\$|/remote|; s|^|--exclude ${SOURCES#/}/|")
+
+# Lists the archives [relative to `software`] of ports activated by this script
+archives() {
+	"$PORT" -q echo active 2>/dev/null | while read -r NAME; do
+		if echo "$ACTIVE" | grep -qFx "$NAME"; then
+			continue
+		fi
+		FILES=$(find "$SOFTWARE/$NAME" -mindepth 1 -maxdepth 1 -type f 2>/dev/null)
+		if [ ! "$FILES" ]; then
+			echo "No archive for $NAME. \`portimage_mode\` must be 'archive'." >&2
+			exit 1
+		fi
+		echo "$FILES" | sed "s|^$SOFTWARE/||"
+	done
+}
+
+# Saves the archives of ports activated by this script
+save_packages() {
+	if ARCHIVES=$(archives) && [ "$ARCHIVES" ]; then
+		# shellcheck disable=SC2086
+		$SUDO tar cf "$PACKAGES_TAR" -C "$SOFTWARE" $ARCHIVES
+	else
+		echo "Packages will not be cached."
+	fi
+}
+
+# Stages saved archives where `port` looks for already-downloaded archives
+stage_packages() {
+	$SUDO mkdir -p "$VERIFIED"
+	$SUDO tar xf "$PACKAGES_TAR" --strip-components 1 -C "$VERIFIED"
+}
+
+# Checks that every archive installed came from the stage, rather than the network
+staged_packages() {
+	STAGED=$(tar tf "$PACKAGES_TAR" | sed 's|.*/||')
+	ARCHIVES=$(archives) || return
+	echo "$ARCHIVES" | sed 's|.*/||' | while read -r ARCHIVE; do
+		if ! echo "$STAGED" | grep -qFx "$ARCHIVE"; then
+			exit 1
+		fi
+	done
+}
+
+# Binary-only, so that a port whose archive is no longer available fails instead of building
+install_packages() {
+	$SUDO "$PORT" -N -b install "$@"
+}
+
+# No cache
+if [ "$SOURCES_TAR" = - ]; then
+	echo "::group::Update [no cache]"
+	$SUDO "$PORT" sync
+	echo ::endgroup::
+	echo "::group::Install [no cache]"
+	$SUDO "$PORT" -N install "$@"
+	echo ::endgroup::
+	exit
+fi
+
+if [ -f "$SOURCES_TAR" ]; then
+	echo "::group::Update [cache hit]"
+	$SUDO tar xf "$SOURCES_TAR" -C /
+	echo ::endgroup::
+	if [ -f "$PACKAGES_TAR" ]; then
+		echo "::group::Install [cache hit]"
+		stage_packages
+		if install_packages "$@" && staged_packages; then
+			rm -f "$SOURCES_TAR" "$PACKAGES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Incomplete packages cache."
+		echo ::endgroup::
+	else
+		echo "::group::Install [cache miss]"
+		if install_packages "$@"; then
+			save_packages
+			rm -f "$SOURCES_TAR"
+			echo ::endgroup::
+			exit
+		fi
+		echo "Stale source cache."
+		echo ::endgroup::
+	fi
+	echo "::group::Update [refresh]"
+else
+	echo "::group::Update [cache miss]"
+fi
+
+# Fresh sources & packages
+$SUDO "$PORT" sync
+# shellcheck disable=SC2086
+$SUDO tar cf "$SOURCES_TAR" $EXCLUDES -C / "${SOURCES#/}"
+echo ::endgroup::
+echo "::group::Install [cache miss]"
+$SUDO "$PORT" -N install "$@"
+save_packages
+echo ::endgroup::

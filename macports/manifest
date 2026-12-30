@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+PORT=$1; shift
+PREFIX=$(./macports/prefix "$PORT")
+PACKAGES=$(cat)
+
+# Hash sources list. The ports tree and its archives are specific to the macOS & MacPorts releases.
+SOURCES_KEY=$({ cat "$PREFIX/etc/macports/sources.conf"; "$PORT" -q version; uname -r | cut -d. -f1; } | sha256sum | cut -d' ' -f1)
+
+# Filter installed packages. Variants [+foo -bar] and versions [@1.0] belong to the preceding port.
+INSTALLED=$("$PORT" -q echo active 2>/dev/null || true)
+INSTALLED_KEY=$(echo "$INSTALLED" | sha256sum | cut -d' ' -f1)
+PACKAGES=$(echo "$PACKAGES" | tr -s '[:space:]' '\n' | awk '
+	NF == 0 { next }
+	/^[-+@]/ { GROUP = GROUP " " $0; next }
+	GROUP != "" { print GROUP }
+	{ GROUP = $0 }
+	END { if (GROUP != "") print GROUP }
+' | while read -r NAME SPEC; do
+	if ! echo "$INSTALLED" | grep -qFx "$NAME"; then
+		echo "$NAME${SPEC:+ $SPEC}"
+	fi
+done | sort | xargs echo)
+
+# Output manifest
+echo "$SOURCES_KEY:$INSTALLED_KEY:$PACKAGES"

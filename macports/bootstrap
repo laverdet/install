@@ -1,0 +1,123 @@
+#!/bin/sh
+set -eu
+PORT=$1; shift
+PREFIX=/opt/local
+SUDO=$(command -v sudo || true)
+
+# Already installed?
+if command -v "$PORT" >/dev/null; then
+	exit
+fi
+case $PORT in
+	*/*)
+		if [ "$PORT" != "$PREFIX/bin/port" ]; then
+			echo "error: $PORT not found" >&2
+			exit 1
+		fi
+		;;
+esac
+if [ -x "$PREFIX/bin/port" ]; then
+	echo "$PREFIX/bin" >> "$GITHUB_PATH"
+	echo "$PREFIX/sbin" >> "$GITHUB_PATH"
+	exit
+fi
+
+# Without a package argument this only prints the cache key, or nothing if already installed. The
+# installer is specific to the macOS release.
+MACOS=$(sw_vers -productVersion)
+MACOS=${MACOS%%.*}
+if [ $# = 0 ]; then
+	echo "$MACOS"
+	exit
+fi
+
+# Stripped installer package, kept for the cache. `-` if not caching.
+CACHED=$1; shift
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+# `installer` rejects a package whose name doesn't end in `.pkg`
+PKG=$TMP/MacPorts.pkg
+if [ -f "$CACHED" ]; then
+	echo "Installing MacPorts [cache hit]"
+	mv "$CACHED" "$PKG"
+else
+	# Latest release
+	RELEASE_URL=$(curl -fsSL --retry 3 https://distfiles.macports.org/MacPorts/RELEASE_URL)
+	VERSION=${RELEASE_URL##*/v}
+
+	# Installers are named after the macOS release. Releases before Sequoia lack `sha256sum`, which
+	# the manifest requires.
+	case $MACOS in
+		15) NAME=Sequoia ;;
+		26) NAME=Tahoe ;;
+		27) NAME=GoldenGate ;;
+		*)
+			# Newer than this script; look up the name from the release's installers
+			if [ "${GITHUB_TOKEN:-}" ]; then
+				set -- -H "Authorization: Bearer $GITHUB_TOKEN"
+			fi
+			NAME=$(curl -fsSL --retry 3 "$@" "https://api.github.com/repos/macports/macports-base/releases/tags/v$VERSION" |
+				grep -oE "MacPorts-$VERSION-$MACOS-[A-Za-z]+\.pkg" | head -1)
+			NAME=${NAME%.pkg}
+			NAME=${NAME##*-}
+			if [ ! "$NAME" ]; then
+				echo "error: no MacPorts $VERSION installer for macOS $MACOS" >&2
+				exit 1
+			fi
+			;;
+	esac
+	RELEASE=MacPorts-$VERSION-$MACOS-$NAME.pkg
+	echo "Installing $RELEASE"
+	curl -fsSL --retry 3 -o "$TMP/$RELEASE" "https://github.com/macports/macports-base/releases/download/v$VERSION/$RELEASE"
+	pkgutil --check-signature "$TMP/$RELEASE" >/dev/null
+
+	# The installer's postinstall script runs `port selfupdate`, which would sync the ports tree
+	# outside of this action's cache. Strip it from the package, and do the parts of it that still
+	# apply below.
+	pkgutil --expand "$TMP/$RELEASE" "$TMP/pkg"
+	COMPONENT=$(find "$TMP/pkg" -mindepth 1 -maxdepth 1 -name '*.pkg')
+	rm -r "$COMPONENT/Scripts"
+	sed -i '' '/<scripts>/,/<\/scripts>/d' "$COMPONENT/PackageInfo"
+	pkgutil --flatten "$COMPONENT" "$PKG"
+fi
+$SUDO installer -pkg "$PKG" -target /
+if [ "$CACHED" != - ]; then
+	mv "$PKG" "$CACHED"
+fi
+
+# Unprivileged user that MacPorts drops to while fetching & building
+if ! dscl -q . -read /Groups/macports >/dev/null 2>&1; then
+	$SUDO dseditgroup -q -o create macports
+fi
+if ! dscl -q . -list /Users/macports >/dev/null 2>&1; then
+	NEXTUID=501
+	while [ "$(dscl -q /Search -search /Users UniqueID $NEXTUID)" ]; do
+		NEXTUID=$((NEXTUID + 1))
+	done
+	$SUDO dscl -q . -create /Users/macports UniqueID $NEXTUID
+	# Implicitly added by `-create`, and unwanted for a user that can't log in
+	for ATTRIBUTE in AuthenticationAuthority PasswordPolicyOptions dsAttrTypeNative:KerberosKeys dsAttrTypeNative:ShadowHashData; do
+		$SUDO dscl -q . -delete /Users/macports "$ATTRIBUTE" 2>/dev/null || true
+	done
+	$SUDO dscl -q . -create /Users/macports RealName MacPorts
+	$SUDO dscl -q . -create /Users/macports Password '*'
+	$SUDO dscl -q . -create /Users/macports PrimaryGroupID "$(dscl -q . -read /Groups/macports PrimaryGroupID | awk '{print $2}')"
+	$SUDO dscl -q . -create /Users/macports NFSHomeDirectory "$PREFIX/var/macports/home"
+	$SUDO dscl -q . -create /Users/macports UserShell /usr/bin/false
+fi
+
+# Default configuration
+for CONF in archive_sites.conf macports.conf pubkeys.conf sources.conf variants.conf; do
+	if [ ! -f "$PREFIX/etc/macports/$CONF" ]; then
+		$SUDO cp "$PREFIX/etc/macports/$CONF.default" "$PREFIX/etc/macports/$CONF"
+	fi
+done
+# Keep the binary archive of each installed port, so that it can be cached. The default on APFS is
+# to keep only an extracted copy.
+echo 'portimage_mode archive' | $SUDO tee -a "$PREFIX/etc/macports/macports.conf" >/dev/null
+
+# The registry is created on first use, which requires root
+$SUDO "$PREFIX/bin/port" -q version >/dev/null
+
+echo "$PREFIX/bin" >> "$GITHUB_PATH"
+echo "$PREFIX/sbin" >> "$GITHUB_PATH"

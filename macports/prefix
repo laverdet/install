@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+PORT_PATH=$(command -v "$1") || {
+	echo "error: $1 not found" >&2
+	exit 1
+}
+PREFIX=${PORT_PATH%/bin/port}
+if [ "$PREFIX" = "$PORT_PATH" ]; then
+	echo "error: unknown prefix for $PORT_PATH" >&2
+	exit 1
+fi
+echo "$PREFIX"
